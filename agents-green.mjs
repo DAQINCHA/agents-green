@@ -17,6 +17,9 @@
  *   agents-green uninstall [--dry-run|--yes|-y|--no-backup] [all|claude|codex|agy|pi|codebuddy]
  *   agents-green -h | --help | help
  *
+ * install / setup 会把自身收编到 $AGENTS_HOME/.dependencies/agents-green/，
+ * 并在入口目录生成 agg 快捷命令，任意目录可用。
+ *
  * 环境变量：
  *   AGENTS_HOME   安装根目录（默认 ~/.agents；可设为任意可写目录的绝对路径）
  *   NODE_VER / NPM_VER / CLAUDE_VER / CODEX_VER / PI_VER / CODEBUDDY_VER
@@ -141,6 +144,9 @@ const pNpmCache = () => path.join(H, '.dependencies', '.npm-cache');
 const pPlatform = () => path.join(H, '.dependencies', '.platform');
 const pAgy = () => path.join(H, 'agy', IS_WIN ? 'agy.exe' : 'agy');
 const pAgyVer = () => path.join(H, 'agy', '.version');
+// 收编到 .dependencies 下的自身副本，agg 入口长期指向这里
+const pSelfCopyDir = () => path.join(H, '.dependencies', 'agents-green');
+const SELF_SCRIPTS = ['agents-green.mjs', 'agents-green.sh', 'agents-green.command', 'agents-green.cmd'];
 
 // ---------------------------------------------------------------- 小而常用的工具
 
@@ -622,6 +628,14 @@ function realOrSelf(p) {
   try { return fs.realpathSync(p); } catch { return p; }
 }
 
+// 比较两个真实路径是否指向同一目录（Windows 忽略大小写，忽略末尾斜杠）
+function sameRealPath(a, b) {
+  const norm = (s) => (IS_WIN ? String(s || '').toLowerCase() : String(s || '')).replace(/[\\/]+$/, '');
+  const x = norm(a);
+  const y = norm(b);
+  return Boolean(x && y && x === y);
+}
+
 function isOwnSymlinkTarget(link) {
   try {
     const tgt = fs.readlinkSync(link);
@@ -848,6 +862,94 @@ function entryFileNames(components, withNode) {
   return [...new Set(names)];
 }
 
+// agg 入口：转到 .dependencies 里的自身副本，脚本原始文件夹删了也不影响
+function aggUnixBody() {
+  return `export AGENTS_HOME="\${AGENTS_HOME:-${H}}"\nexec "${path.join(pSelfCopyDir(), 'agents-green.sh')}" "$@"`;
+}
+
+function aggGitBashBody() {
+  const dir = pSelfCopyDir();
+  return [
+    `export AGENTS_HOME="\${AGENTS_HOME:-${H}}"`,
+    `export AGENTS_GREEN_SELF_DIR="${gitBashPath(dir)}"`,
+    'export AGENTS_GREEN_LAUNCHER="agg"',
+    `exec "${gitBashPath(pNode())}" "${gitBashPath(path.join(dir, 'agents-green.mjs'))}" "$@"`,
+  ].join('\n');
+}
+
+function aggCmdBody() {
+  // 不用 call：直接把控制权交给托管副本，卸载时才能连自己一起删
+  return `if not defined AGENTS_HOME set "AGENTS_HOME=${H}"\r\n"${path.join(pSelfCopyDir(), 'agents-green.cmd')}" %*`;
+}
+
+function writeAggEntry(binDir) {
+  if (IS_WIN) {
+    if (!writeCmdShim(path.join(binDir, 'agg.cmd'), aggCmdBody())) return false;
+    if (!writeShim(path.join(binDir, 'agg'), aggGitBashBody())) return false;
+  } else if (!writeShim(path.join(binDir, 'agg'), aggUnixBody())) return false;
+  ok('已写入入口：agg（任意目录进入菜单）');
+  return true;
+}
+
+// 把自身收编一份到 $AGENTS_HOME/.dependencies/agents-green/，供 agg 长期使用
+function syncSelfCopy() {
+  const dstDir = pSelfCopyDir();
+  const srcReal = realOrSelf(SELF_DIR);
+  const dstReal = realOrSelf(dstDir);
+  if (srcReal && dstReal) {
+    const a = (IS_WIN ? srcReal.toLowerCase() : srcReal).replace(/[\\/]+$/, '');
+    const b = (IS_WIN ? dstReal.toLowerCase() : dstReal).replace(/[\\/]+$/, '');
+    if (a === b) return true; // 正在托管副本里运行（agg setup / agg install），不覆盖自己
+  } else if (normalizeAgentsPath(SELF_DIR, process.cwd()) === normalizeAgentsPath(dstDir, process.cwd())) {
+    return true;
+  }
+
+  try {
+    fs.mkdirSync(dstDir, { recursive: true });
+  } catch {
+    bad(`无法创建托管目录：${dstDir}`);
+    return false;
+  }
+
+  let copied = 0;
+  for (const name of SELF_SCRIPTS) {
+    const src = path.join(SELF_DIR, name);
+    if (!isFile(src)) continue;
+    const dst = path.join(dstDir, name);
+    try {
+      fs.copyFileSync(src, dst);
+      if (!IS_WIN && name !== 'agents-green.cmd') fs.chmodSync(dst, 0o755);
+      copied++;
+    } catch {
+      if (name === 'agents-green.mjs') {
+        bad(`无法同步核心文件到托管目录：${dst}`);
+        return false;
+      }
+    }
+  }
+  if (!isFile(path.join(dstDir, 'agents-green.mjs'))) {
+    bad(`托管目录缺少 agents-green.mjs：${dstDir}`);
+    return false;
+  }
+  // 用户只拷了 agents-green.command 到 Mac（没有 .sh）时，补一份 .sh，保证 agg 入口始终有目标
+  if (!IS_WIN) {
+    const shDst = path.join(dstDir, 'agents-green.sh');
+    const cmdDst = path.join(dstDir, 'agents-green.command');
+    if (!isFile(shDst) && isFile(cmdDst)) {
+      try {
+        fs.copyFileSync(cmdDst, shDst);
+        fs.chmodSync(shDst, 0o755);
+        copied++;
+      } catch {
+        bad(`无法由 agents-green.command 生成 agents-green.sh：${shDst}`);
+        return false;
+      }
+    }
+  }
+  ok(`已同步自身副本：${dstDir}（${copied} 个文件）`);
+  return true;
+}
+
 // 清场：只删自己写过的入口，外来的一律备份让位
 function clearForeignEntries(binDir, names) {
   for (const name of names) {
@@ -982,12 +1084,12 @@ function writeWindowsEntries(binDir, components, withNode) {
 function writeEntries(binDir, withNode, components) {
   const list = components.length ? components : COMPONENTS;
   // Unix 的 node / npm / npx 冲突处理在 writeUnixEntries 里（外来软链要原样保留，不能备份走）；
-  // Windows 的 .cmd 冲突统一在这里先备份成 .bak。
+  // Windows 的 .cmd 冲突统一在这里先备份成 .bak。agg 同名文件同样走 .bak 护栏。
   const names = entryFileNames(list, withNode && IS_WIN);
-  if (!clearForeignEntries(binDir, names)) return false;
+  if (!clearForeignEntries(binDir, [...names, 'agg'])) return false;
 
-  if (IS_WIN) return writeWindowsEntries(binDir, list, withNode);
-  return writeUnixEntries(binDir, list, withNode);
+  if (IS_WIN) return writeWindowsEntries(binDir, list, withNode) && writeAggEntry(binDir);
+  return writeUnixEntries(binDir, list, withNode) && writeAggEntry(binDir);
 }
 
 // ---------------------------------------------------------------- Windows PATH
@@ -1573,6 +1675,7 @@ async function installAction(key) {
     step('跳过入口创建（未装任何 CLI，避免写出指向空文件的命令）');
   } else {
     step('建立命令入口');
+    if (!syncSelfCopy()) return 1;
     binDir = pickBinDir();
     if (!binDir) { bad('找不到可写的 bin 目录'); return 1; }
     ok(`入口目录：${binDir}`);
@@ -1596,6 +1699,7 @@ async function installAction(key) {
     out(`${C.green}${C.bold}安装完成。${C.reset}`);
     out(`\n${C.bold}下一步：${C.reset}`);
     out('  · 新开终端跑 claude / codex / agy / pi / codebuddy（首次会引导登录）');
+    if (binDir) out(`  · 任意目录敲 agg 进菜单；agg update / agg setup / agg install … 等价于直接运行本脚本`);
     out(`  · 登录态存在 ${loginStateHint()}，不在 ${H} 内`);
     if (S.action === 'menu') out('  · 更新版本选「2 更新」，修入口选「4 设置环境」');
     else out('  · 更新版本用 update，修入口用 setup');
@@ -1633,12 +1737,12 @@ function cleanEnv(binDir, nodeOnPath) {
   };
 }
 
-function probeVersion(name, env) {
+function probeVersion(name, env, arg = '--version') {
   if (IS_WIN) {
-    const r = run(env.ComSpec, ['/d', '/s', '/c', `${name} --version`], { env, timeout: 60000 });
+    const r = run(env.ComSpec, ['/d', '/s', '/c', `${name} ${arg}`], { env, timeout: 60000 });
     return { status: r.status, text: firstLine(r.stdout || r.stderr) };
   }
-  const r = run(name, ['--version'], { env, timeout: 60000 });
+  const r = run(name, [arg], { env, timeout: 60000 });
   return { status: r.status, text: firstLine(r.stdout || r.stderr) };
 }
 
@@ -1671,6 +1775,13 @@ function verifyCommands(binDir, nodeOnPath, components) {
     if (r.status === 0 && text) ok(`${name}：${text}`);
     else { bad(`${name} 无法运行${text ? `：${text}` : ''}`); fail = true; }
   }
+
+  if (binDir) {
+    // 只验退出码：agg 把 --help 完整转发给核心
+    const r = probeVersion('agg', env, '--help');
+    if (r.status === 0) ok('agg：入口可用');
+    else { bad('agg 入口无法运行'); fail = true; }
+  }
   return !fail;
 }
 
@@ -1688,7 +1799,17 @@ function looksLikeAgentsHome(dir) {
 }
 
 function resolveAgentsHome() {
-  for (const c of [SELF_DIR, path.join(os.homedir(), '.agents')]) {
+  const cands = [];
+  // 通过 agg 运行时脚本在 <root>/.dependencies/agents-green，反推 <root>
+  const selfReal = realOrSelf(SELF_DIR);
+  if (selfReal) {
+    const parent = path.dirname(selfReal);
+    if (path.basename(selfReal) === 'agents-green' && path.basename(parent) === '.dependencies') {
+      cands.push(path.dirname(parent));
+    }
+  }
+  cands.push(SELF_DIR, path.join(os.homedir(), '.agents'));
+  for (const c of cands) {
     if (looksLikeAgentsHome(c)) return c;
   }
   return '';
@@ -1774,6 +1895,7 @@ async function setupAction() {
   if (IS_MAC) clearQuarantine();
 
   step('建立命令入口');
+  if (!syncSelfCopy()) return 1;
   const binDir = pickBinDir();
   if (!binDir) { bad('找不到可写的 bin 目录'); return 1; }
   ok(`入口目录：${binDir}`);
@@ -1812,9 +1934,10 @@ async function setupAction() {
 
   out(`\n${C.bold}下一步：${C.reset}`);
   out(`  1. 新开终端窗口，敲 ${S.present.join(' ')} 即可`);
-  out(`  2. 首次运行会引导登录，登录态存在 ${loginStateHint()}（不在本目录内）`);
-  if (IS_MAC) out('  3. 若用 Magpie，退出并重开一次，Agents 面板才会重新扫描');
-  out(`  ${IS_MAC ? '4' : '3'}. 更新版本：菜单选「2 更新」，或运行 ${LAUNCHER} update`);
+  out(`  2. 任意目录敲 agg 进菜单；agg update / agg setup / agg install … 等价于直接运行本脚本`);
+  out(`  3. 首次运行会引导登录，登录态存在 ${loginStateHint()}（不在本目录内）`);
+  if (IS_MAC) out('  4. 若用 Magpie，退出并重开一次，Agents 面板才会重新扫描');
+  out(`  ${IS_MAC ? '5' : '4'}. 更新版本：菜单选「2 更新」，或运行 ${LAUNCHER} update`);
   return vfail;
 }
 
@@ -2041,11 +2164,12 @@ function writeRuntimeHandoff({ stagedNode, npmNew, npmOld, npmDir, npmCli }) {
   if (npmNew) lines.push('if exist "%NPM_OLD%" rmdir /s /q "%NPM_OLD%" >nul 2>&1');
   // 菜单模式会回到菜单并清屏，只在 CLI 模式给明确结果提示
   if (S.action !== 'menu') lines.push('echo 运行时已更新。');
-  lines.push(
-    `rmdir /s /q "${S.tmp}" >nul 2>&1`,
-    'exit /b 0',
-    ':restore',
-  );
+  lines.push(`rmdir /s /q "${S.tmp}" >nul 2>&1`);
+  // CLI 模式（退出码 89）由 agents-green.cmd 直接执行本脚本、不再回来，这里顺手删掉自己；
+  // 菜单模式（退出码 88）仍保持 exit /b，由调用方 call 之后清理
+  if (S.action !== 'menu') lines.push('(goto) 2>nul & del /f /q "%~f0" & exit /b 0');
+  else lines.push('exit /b 0');
+  lines.push(':restore');
   if (S.action !== 'menu') lines.push('echo 运行时更新失败，已尝试恢复原来的 Node / npm。');
   lines.push(
     'del /f /q "%NODE_DST%" >nul 2>&1',
@@ -2059,7 +2183,11 @@ function writeRuntimeHandoff({ stagedNode, npmNew, npmOld, npmDir, npmCli }) {
   }
   lines.push('goto fail', ':fail_untouched');
   if (S.action !== 'menu') lines.push('echo 运行时更新失败，当前运行时未改动。');
-  lines.push(':fail', 'set "RC=1"', 'exit /b %RC%', '');
+  lines.push(':fail', 'set "RC=1"');
+  // CLI 模式自行收尾删除；失败分支保留非 0 退出码。菜单模式仍交给调用方 call 后删
+  if (S.action !== 'menu') lines.push('(goto) 2>nul & del /f /q "%~f0" & exit /b %RC%');
+  else lines.push('exit /b %RC%');
+  lines.push('');
   try {
     fs.mkdirSync(path.dirname(HANDOFF_FILE), { recursive: true });
     fs.writeFileSync(HANDOFF_FILE, lines.join('\r\n'), 'utf8');
@@ -2486,8 +2614,12 @@ async function uninstallAction(key) {
   if (!['all', ...COMPONENTS].includes(key)) {
     die(`未知组件：${key}（可用 all / claude / codex / agy / pi / codebuddy）`);
   }
-  const entryKeys = ['claude', 'codex', 'agy', 'pi', 'codebuddy', 'cbc', 'node', 'npm', 'npx'];
+  const entryKeys = ['claude', 'codex', 'agy', 'pi', 'codebuddy', 'cbc', 'node', 'npm', 'npx', 'agg'];
   const failedItems = [];
+  const deferredDeletes = [];
+  let lockedNode = false;
+  let lockedSelf = false;
+  let handoffWritten = false;
 
   step('确认目标');
   guardUninstallTarget();
@@ -2509,7 +2641,7 @@ async function uninstallAction(key) {
   step('将清理的脚本内容');
   out(`  ${C.dim}·${C.reset} claude / codex / pi / codebuddy 中的 node_modules、package.json、package-lock.json 等`);
   out(`  ${C.dim}·${C.reset} agy 中的 agy 二进制、.version（其余文件保留）`);
-  out(`  ${C.dim}·${C.reset} .dependencies（Node、npm、缓存、临时目录）`);
+  out(`  ${C.dim}·${C.reset} .dependencies（Node、npm、缓存、临时目录，以及 agg 用的 agents-green 副本）`);
   out(`  ${C.dim}·${C.reset} 保留 ${H} 本身及其中其他内容`);
 
   step('不会改动的东西');
@@ -2545,6 +2677,10 @@ async function uninstallAction(key) {
     const files = [];
     const candidates = [
       'README.md', 'agents-green.mjs', 'agents-green.command', 'agents-green.sh', 'agents-green.cmd',
+      '.dependencies/agents-green/agents-green.mjs',
+      '.dependencies/agents-green/agents-green.command',
+      '.dependencies/agents-green/agents-green.sh',
+      '.dependencies/agents-green/agents-green.cmd',
       'claude/package.json', 'claude/package-lock.json',
       'codex/package.json', 'codex/package-lock.json',
       'agy/.version',
@@ -2579,7 +2715,10 @@ async function uninstallAction(key) {
   step('清理入口');
   for (const p of foundEntries) {
     if (rmPath(p)) ok(`已删除 ${p}`);
-    else { bad(`删除失败：${p}（可能需要 sudo）`); failedItems.push(p); }
+    else if (IS_WIN && HANDOFF_FILE) {
+      deferredDeletes.push(p);
+      warn(`正在使用，已安排由 agents-green.cmd 退出后删除：${p}`);
+    } else { bad(`删除失败：${p}（可能需要 sudo）`); failedItems.push(p); }
   }
   // 清理指向已消失目标的失效软链
   for (const d of binCandidates()) {
@@ -2652,7 +2791,6 @@ async function uninstallAction(key) {
       warn(`跳过软链目录：${depDir}（请手动确认）`);
     } else if (isDir(depDir)) {
       let depFail = false;
-      let lockedNode = false;
       for (const sub of ['node', 'npm', '.npm-cache', '.install-tmp', '.update-tmp', '.platform']) {
         const q = path.join(depDir, sub);
         if (!exists(q) && !isSymlink(q)) continue;
@@ -2672,14 +2810,47 @@ async function uninstallAction(key) {
         const q = path.join(depDir, name);
         if (!rmPath(q)) { bad(`删除失败：${q}`); failedItems.push(q); depFail = true; }
       }
+
+      // 收编的自身副本：只删本脚本同步进去的四个文件，非空目录保留
+      const selfDir = pSelfCopyDir();
+      // 通过托管副本的 agents-green.cmd 运行 agg 时，cmd.exe 并不会锁住 .cmd 文件。
+      // 若在这里删掉正在执行的批处理，Node 退出 89 后 cmd.exe 就找不到自己、无法执行交接脚本，
+      // 因此这种情况一个文件都不动，整体交给 HANDOFF_FILE 在 Node 退出后统一清理。
+      const runningInSelfDir = !isSymlink(selfDir) && IS_WIN && Boolean(HANDOFF_FILE) && sameRealPath(realOrSelf(SELF_DIR), realOrSelf(selfDir));
+      if (runningInSelfDir) lockedSelf = true;
+      if (isSymlink(selfDir)) {
+        warn(`跳过软链目录：${selfDir}（请手动确认）`);
+      } else if (isDir(selfDir)) {
+        for (const f of SELF_SCRIPTS) {
+          if (runningInSelfDir) break;
+          const q = path.join(selfDir, f);
+          if (!exists(q) && !isSymlink(q)) continue;
+          if (!rmPath(q)) {
+            // 通过 agg 卸载时，托管 agents-green.cmd 正被 cmd 占用，交给交接脚本退出后删
+            if (IS_WIN && HANDOFF_FILE) { lockedSelf = true; continue; }
+            bad(`删除失败：${q}`);
+            failedItems.push(q);
+            depFail = true;
+          }
+        }
+        const selfLeft = readdirSafe(selfDir);
+        if (lockedSelf && !depFail) {
+          warn(`托管副本正在运行，已安排由 agents-green.cmd 退出后删除：${selfDir}`);
+        } else if (!depFail && selfLeft.length === 0) {
+          try { fs.rmdirSync(selfDir); ok(`已删除 ${selfDir}`); } catch { bad(`目录未能删除：${selfDir}`); failedItems.push(selfDir); depFail = true; }
+        } else if (selfLeft.length) {
+          warn(depFail ? `部分内容未能删除，目录保留：${selfDir}` : `保留 ${selfDir}（里面还有非本脚本的内容）`);
+        }
+      }
+
       if (lockedNode) {
         warn(`node.exe 正在运行，已安排由 agents-green.cmd 在退出后删除：${pNode()}`);
       }
       const left = readdirSafe(depDir);
       if (!depFail && left.length === 0) {
         try { fs.rmdirSync(depDir); ok(`已删除 ${depDir}`); } catch { bad(`目录未能删除：${depDir}`); failedItems.push(depDir); }
-      } else if (lockedNode && !depFail) {
-        ok(`.dependencies 里只剩被占用的 node.exe，交由 agents-green.cmd 退出后清理`);
+      } else if ((lockedNode || lockedSelf || deferredDeletes.length) && !depFail) {
+        ok('.dependencies 的剩余内容交由 agents-green.cmd 退出后清理');
       } else if (left.length) {
         warn(depFail ? `部分内容未能删除，目录保留：${depDir}` : `保留 ${depDir}（里面还有非本脚本的内容）`);
       } else {
@@ -2698,27 +2869,36 @@ async function uninstallAction(key) {
       }
     }
 
-    // Windows：node.exe 正被自己占用时，交给 .cmd 删除
-    if (IS_WIN && isFile(pNode())) {
-      if (HANDOFF_FILE) {
-        const updTmp = path.join(H, '.update-tmp');
-        const lines = [
-          '@echo off',
-          'setlocal EnableExtensions',
-          `del /f /q "${pNode()}" >nul 2>&1`,
-          `del /f /q "${pNode()}.new" >nul 2>&1`,
-          // 只删空目录：用户在 .dependencies 里自己放的文件必须留下
-          `rmdir "${path.dirname(pNode())}" >nul 2>&1`,
-          `rmdir "${path.join(H, '.dependencies')}" >nul 2>&1`,
-          `rmdir /s /q "${updTmp}" >nul 2>&1`,
-          'exit /b 0',
-          '',
-        ];
-        try {
-          fs.writeFileSync(HANDOFF_FILE, lines.join('\r\n'), 'utf8');
-          out(`  ${C.dim}node.exe 正在运行，交由 agents-green.cmd 收尾删除...${C.reset}`);
-        } catch { /* 交不出去就留给用户手动清理 */ }
-      }
+    // Windows：node.exe / 托管副本 / 入口正被自己占用时，交给 .cmd 删除
+    if (IS_WIN && HANDOFF_FILE && (isFile(pNode()) || lockedNode || lockedSelf || deferredDeletes.length)) {
+      const updTmp = path.join(H, '.update-tmp');
+      const selfDir = pSelfCopyDir();
+      const lines = [
+        '@echo off',
+        'setlocal EnableExtensions',
+      ];
+      // 被占用而没删掉的入口（含 agg.cmd / agg）
+      for (const p of deferredDeletes) lines.push(`del /f /q "${p}" >nul 2>&1`);
+      lines.push(`rmdir "${path.join(H, 'bin')}" >nul 2>&1`);
+      // 托管副本里的脚本必须先删，否则非递归 rmdir 会因目录非空失败
+      for (const f of SELF_SCRIPTS) lines.push(`del /f /q "${path.join(selfDir, f)}" >nul 2>&1`);
+      lines.push(
+        `del /f /q "${pNode()}" >nul 2>&1`,
+        `del /f /q "${pNode()}.new" >nul 2>&1`,
+        // 只删空目录：用户在 .dependencies 里自己放的文件必须留下
+        `rmdir "${selfDir}" >nul 2>&1`,
+        `rmdir "${path.dirname(pNode())}" >nul 2>&1`,
+        `rmdir "${path.join(H, '.dependencies')}" >nul 2>&1`,
+        `rmdir /s /q "${updTmp}" >nul 2>&1`,
+        // 关闭自身文件句柄后删掉交接临时文件，避免残留
+        '(goto) 2>nul & del /f /q "%~f0"',
+        '',
+      );
+      try {
+        fs.writeFileSync(HANDOFF_FILE, lines.join('\r\n'), 'utf8');
+        handoffWritten = true;
+        out(`  ${C.dim}node.exe / 托管副本正在运行，交由 agents-green.cmd 收尾删除...${C.reset}`);
+      } catch { /* 交不出去就留给用户手动清理 */ }
     }
 
     if (isDir(H)) ok(`安装根目录已保留：${H}`);
@@ -2730,10 +2910,12 @@ async function uninstallAction(key) {
   step('验证');
   let leftover = 0;
   for (const e of entryKeys) {
+    // 已排队给交接脚本的入口，退出后自然消失，不算残留
+    if (deferredDeletes.some((p) => path.basename(p) === e || path.basename(p) === `${e}.cmd`)) continue;
     const p = lookupCommand(e);
     if (p) { warn(`${e} 仍可用：${p}（${leftoverHint()}）`); leftover = 1; }
   }
-  if (!leftover) ok('五个 AI 与 node/npm/npx 均已从 PATH 消失');
+  if (!leftover) ok('五个 AI、node/npm/npx 与 agg 均已从 PATH 消失');
 
   if (failedItems.length) {
     out(`\n${C.red}${C.bold}卸载部分完成，以下 ${failedItems.length} 项未能删除。${C.reset}`);
@@ -2745,7 +2927,7 @@ async function uninstallAction(key) {
   if (S.backup) out(`${C.dim}如需恢复：把备份里的 agents-green.mjs 与启动脚本拷回任意目录，运行 install 重新安装。${C.reset}`);
   else out(`${C.dim}（未备份）如需恢复：重新获取 agents-green 后运行 install。${C.reset}`);
 
-  if (IS_WIN && isFile(pNode())) return 89;
+  if (IS_WIN && handoffWritten) return 89;
   return 0;
 }
 
@@ -2885,6 +3067,10 @@ function printHelp() {
        1-5 依次为 Claude / Codex / Antigravity / Pi / CodeBuddy，6 全部，7 运行时
   agents-green uninstall [--dry-run|--yes|-y|--no-backup] [all|claude|codex|agy|pi|codebuddy]
   agents-green -h | --help | help
+
+装好后任意目录通用：
+  agg                                                    交互菜单
+  agg install / setup / update / uninstall …             等价于直接运行本脚本
 
 环境变量：
   AGENTS_HOME       安装根目录（默认 ~/.agents）

@@ -212,3 +212,67 @@ CodeBuddy 完成后需自行核对并在回复中汇报：
 4. 在本机（macOS）实际执行只读命令验证：`./agents-green.command --help`、`./agents-green.sh --help`、`./agents-green.command uninstall --dry-run all`（配合临时空/模拟路径或现有 `~/.agents` 只读预览），确认无运行时报错且完全兼容现有 macOS 环境。
 5. `README.md` 已同步更新跨平台使用说明、目录结构、架构与限制。
 6. 未新增任何第三方依赖、临时脚本或测试文件，未擅自 `git commit` / `git push`。
+
+
+## 6. 快捷入口 `agg` 规格（做法 1：收编进 `$AGENTS_HOME`）
+
+### 6.1 目标与体验
+
+- 在 `install`（全部或单组件，未设 `SKIP_LINKS=1`）和 `setup` 建立命令入口时，同步将本工具收编一份到 `$AGENTS_HOME/.dependencies/agents-green/`，并在入口目录中生成 **`agg`** 快捷命令。
+- 装完后，用户在任意目录、任意终端敲 `agg` 即可进入交互菜单；敲 `agg update` / `agg setup` / `agg install ...` / `agg uninstall ...` 等价于直接运行脚本；即使最初下载或存放脚本的文件夹被删除或移动，`agg` 依然可用。
+- 在终端里直接敲 `agg` 退出时，不触发 macOS `.command` 双击专用的「按回车确认退出脚本...」暂停。
+
+### 6.2 托管副本目录与同步规则（`syncSelfCopy()`）
+
+- 托管路径：`$AGENTS_HOME/.dependencies/agents-green/`。
+- 在 `install` 和 `setup` 建立入口前执行 `syncSelfCopy()`：
+  - 若当前 `SELF_DIR` 解析真实路径后与托管路径相同（即用户正在直接通过 `agg` 跑 `setup`/`install`），跳过复制，不覆盖自身。
+  - 否则创建托管目录，复制 `SELF_DIR` 中存在的 `agents-green.mjs`、`agents-green.sh`、`agents-green.command`、`agents-green.cmd`（缺哪个跳过哪个，但 `agents-green.mjs` 必须成功），在 Unix 上对 `.mjs`、`.sh`、`.command` 保持 `0o755` 可执行权限。
+- `resolveAgentsHome()` 增强：若 `SELF_DIR` 正好是 `<root>/.dependencies/agents-green`，自动将 `<root>` 纳入安装根探测候选列表。
+
+### 6.3 各平台 `agg` 入口格式
+
+入口生成同样受「外来文件先备份 `.bak`、绝不静默覆盖」护栏保护，且带标准 `agents-green: agg -> <AGENTS_HOME>` 标记：
+
+1. **macOS / Linux / WSL**（`$binDir/agg`）：
+   ```sh
+   #!/bin/sh
+   # agents-green: agg -> <AGENTS_HOME>
+   export AGENTS_HOME="${AGENTS_HOME:-<AGENTS_HOME>}"
+   exec "<AGENTS_HOME>/.dependencies/agents-green/agents-green.sh" "$@"
+   ```
+   （说明：调用 `agents-green.sh` 而非 `.command`，使 macOS 终端下 `agg` 退出不触发双击暂停；且若用户安装到自定义 `AGENTS_HOME`，`agg` 能自动记住该目录。）
+
+2. **Windows**（`$binDir/agg.cmd` + `$binDir/agg` Git Bash 伴生入口）：
+   - `agg.cmd`（CRLF 换行，**不用 `call`**，直接交出控制权以兼容 `agg uninstall all` 自删 `agg.cmd`）：
+     ```bat
+     @echo off
+     :: agents-green: agg.cmd -> <AGENTS_HOME>
+     setlocal
+     if not defined AGENTS_HOME set "AGENTS_HOME=<AGENTS_HOME>"
+     "<AGENTS_HOME>\.dependencies\agents-green\agents-green.cmd" %*
+     ```
+   - `agg`（Git Bash 伴生无后缀入口）：
+     ```sh
+     #!/bin/sh
+     # agents-green: agg -> <AGENTS_HOME>
+     export AGENTS_HOME="${AGENTS_HOME:-<AGENTS_HOME>}"
+     export AGENTS_GREEN_SELF_DIR="<AGENTS_HOME>/.dependencies/agents-green"
+     export AGENTS_GREEN_LAUNCHER="agg"
+     exec "<gitBashPath(pNode())>" "<gitBashPath(AGENTS_HOME/.dependencies/agents-green/agents-green.mjs)>" "$@"
+     ```
+
+3. **Windows 引导壳 `agents-green.cmd` 的 `RC == 89` 自清理增强**：
+   - 当用户通过 `agg uninstall all` 卸载全部时，正在执行的是 `$AGENTS_HOME\.dependencies\agents-green\agents-green.cmd`。
+   - `agents-green.cmd` 捕获 `RC == 89` 时，改为**直接跳转（不带 `call`）**执行 `"%AGENTS_GREEN_HANDOFF_FILE%"`，不再返回 `agents-green.cmd`；
+   - `uninstallAction` 生成的 Windows 交接脚本里，负责删除 `node.exe`、`agents-green` 托管目录里的脚本文件（`agents-green.mjs`、`agents-green.cmd`、`agents-green.sh`、`agents-green.command`）、非递归 `rmdir` 空目录（`agents-green`、`node`、`.dependencies`），最后一行用 `(goto) 2>nul & del /f /q "%~f0"` 自我删除交接临时文件。这样即使通过 `agg uninstall all` 卸载也不会报「找不到批处理文件」，也不会误删用户自放文件。
+
+### 6.4 校验、卸载与文档同步
+
+- `verifyCommands`：建了入口后顺手用干净环境跑一次 `agg --help`（仅检查退出码为 0），验证 `agg` 入口可用。
+- `uninstallAction`：
+  - `entryKeys` 加入 `'agg'`，`--dry-run` 与正式卸载均识别并清理 `agg`（Windows 含 `agg.cmd` 与伴生 `agg`）；
+  - `.dependencies` 清理列表加入 `'agents-green'`（只删其中本脚本同步的文件并尝试非递归 `rmdir`，非空则保留；Windows 下若当前正运行其中的 `agents-green.cmd`，交由 `RC=89` 交接脚本在退出后清理）；
+  - 备份清单兼容 `.dependencies/agents-green/agents-green.mjs` 与对应启动壳；
+  - 全部卸载后的 PATH 残留验证也包含 `agg`。
+- 更新 `installAction` / `setupAction` 结束提示、`printHelp()` 和 `README.md`，说明装完即可在任意目录敲 `agg` 进入菜单或执行子命令。

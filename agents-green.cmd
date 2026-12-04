@@ -101,17 +101,14 @@ if "%RC%"=="88" (
   goto :pick_runner_and_run_core
 )
 
-if "%RC%"=="89" (
-  if exist "%AGENTS_GREEN_HANDOFF_FILE%" (
-    call "%AGENTS_GREEN_HANDOFF_FILE%"
-    set "HO_RC=!errorlevel!"
-    del /f /q "%AGENTS_GREEN_HANDOFF_FILE%" >nul 2>&1
-    if not "!HO_RC!"=="0" set "RC=!HO_RC!"
-    if "!RC!"=="89" set "RC=0"
-  ) else (
-    set "RC=0"
-  )
-)
+if not "%RC%"=="89" goto :finish
+if not exist "%AGENTS_GREEN_HANDOFF_FILE%" goto :handoff_missing
+rem 交接脚本会删掉本文件所在的托管目录，不能用 call；直接跳过去，控制权不再回来
+"%AGENTS_GREEN_HANDOFF_FILE%"
+exit /b 0
+
+:handoff_missing
+set "RC=0"
 
 :finish
 rem 双击运行时（cmd /c 启动）停一下，别让窗口一闪就关；终端里运行则直接退出
