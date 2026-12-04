@@ -521,10 +521,27 @@ async function fetchNodeArchive(ver) {
 
 function installNodeBinary(staged, target) {
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.copyFileSync(staged, target);
-  if (!IS_WIN) fs.chmodSync(target, 0o755);
-  writePlatformMarker();
-  return true;
+  // 先落到同目录临时文件，再原子替换：Linux 直接覆写正在运行的二进制会 ETXTBSY
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.new-${process.pid}`);
+  try {
+    fs.copyFileSync(staged, tmp);
+    if (!IS_WIN) fs.chmodSync(tmp, 0o755);
+    if (IS_WIN && exists(target)) {
+      try {
+        fs.renameSync(tmp, target);
+      } catch {
+        fs.rmSync(target, { force: true });
+        fs.renameSync(tmp, target);
+      }
+    } else {
+      fs.renameSync(tmp, target);
+    }
+    writePlatformMarker();
+    return true;
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw e;
+  }
 }
 
 function writePlatformMarker() {
@@ -1459,11 +1476,34 @@ async function installAgy(ver) {
   }
 
   fs.mkdirSync(path.join(H, 'agy'), { recursive: true });
+  const agyTarget = pAgy();
+  // 同目录临时文件 + 原子 rename：避免覆盖正在运行的 agy 触发 ETXTBSY
+  const agyTmp = path.join(path.dirname(agyTarget), `.${path.basename(agyTarget)}.new-${process.pid}`);
   try {
-    fs.copyFileSync(src, pAgy());
-    if (!IS_WIN) fs.chmodSync(pAgy(), 0o755);
-  } catch {
-    bad('复制 Antigravity 失败');
+    fs.copyFileSync(src, agyTmp);
+    if (!IS_WIN) fs.chmodSync(agyTmp, 0o755);
+    if (IS_WIN && exists(agyTarget)) {
+      try {
+        fs.renameSync(agyTmp, agyTarget);
+      } catch {
+        fs.rmSync(agyTarget, { force: true });
+        fs.renameSync(agyTmp, agyTarget);
+      }
+    } else {
+      fs.renameSync(agyTmp, agyTarget);
+    }
+  } catch (e) {
+    try { fs.rmSync(agyTmp, { force: true }); } catch { /* ignore */ }
+    const code = e && e.code ? e.code : '';
+    if (code === 'EBUSY') {
+      bad('复制 Antigravity 失败：目标正在运行或被占用（EBUSY），请先退出 agy 后重试');
+    } else if (code === 'EPERM') {
+      bad('复制 Antigravity 失败：没有权限或被系统占用（EPERM），请检查权限或退出 agy 后重试');
+    } else if (code === 'ETXTBSY') {
+      bad('复制 Antigravity 失败：目标程序正在运行（ETXTBSY），请先退出 agy 后重试');
+    } else {
+      bad(`复制 Antigravity 失败${code ? `（${code}）` : ''}：${e && e.message ? e.message : e}`);
+    }
     return false;
   }
   try {
@@ -1486,8 +1526,8 @@ async function installRuntimeNode(ver) {
   }
   try {
     installNodeBinary(stagedNodePath(ver), pNode());
-  } catch {
-    bad('复制 node 失败');
+  } catch (e) {
+    bad(`复制 node 失败：${e && e.code ? `${e.code} ` : ''}${e && e.message ? e.message : e}`);
     return false;
   }
   const v = firstLine(run(pNode(), ['-v']).stdout);
@@ -1609,19 +1649,47 @@ async function installAction(key) {
   process.env.PATH = `${path.dirname(pNode())}${path.delimiter}${process.env.PATH || ''}`;
   process.env.npm_config_cache = pNpmCache();
 
-  let refreshRuntime = S.force && key === 'all' && !S.confirmed;
-  if (!refreshRuntime && exists(pNode()) && isFile(pNpmCli())) {
-    step('便携运行时');
-    ok(`Node ${firstLine(run(pNode(), ['-v']).stdout)} / npm ${firstLine(run(pNode(), [pNpmCli(), '-v']).stdout)} 已存在，跳过下载`);
-  } else {
-    let nodeVer = nodeVerEnv;
+  const refreshRuntime = S.force && key === 'all' && !S.confirmed;
+
+  const curNodeRaw = exists(pNode()) ? firstLine(run(pNode(), ['-v']).stdout) : '';
+  const curNodeVer = curNodeRaw.replace(/^v/, '');
+  const curNpmVer = curNodeRaw && isFile(pNpmCli())
+    ? firstLine(run(pNode(), [pNpmCli(), '-v']).stdout)
+    : '';
+
+  let needNode = refreshRuntime || !curNodeRaw;
+  const needNpm = refreshRuntime || !curNpmVer;
+  let sameVerLocked = false;
+  let nodeVer = '';
+
+  if (needNode) {
+    nodeVer = nodeVerEnv;
     if (!nodeVer) {
       step('解析最新 Node LTS');
       nodeVer = await resolveNodeVer();
       ok(`选定 v${nodeVer}`);
     }
-    if (!(await installRuntimeNode(nodeVer))) return 1;
+    // Windows 无法覆盖正在运行的 node.exe；同版本强制刷新没有意义
+    const runningPortableNode = path.resolve(process.execPath) === path.resolve(pNode());
+    if (IS_WIN && runningPortableNode && curNodeVer === String(nodeVer).replace(/^v/, '')) {
+      needNode = false;
+      sameVerLocked = true;
+    }
+  }
 
+  if (needNode) {
+    if (!(await installRuntimeNode(nodeVer))) return 1;
+  } else {
+    step('便携运行时');
+    if (sameVerLocked) {
+      ok(`Node ${curNodeRaw} 已是目标版本且正在被 Windows 占用，跳过同版本覆盖`);
+    } else {
+      ok(`Node ${curNodeRaw} 已存在，跳过下载`);
+      if (!isFile(pPlatform())) writePlatformMarker();
+    }
+  }
+
+  if (needNpm) {
     let npmVer = npmVerEnv;
     if (!npmVer) {
       step('解析最新 npm');
@@ -1629,6 +1697,8 @@ async function installAction(key) {
       ok(`选定 ${npmVer}`);
     }
     if (!(await installRuntimeNpm(npmVer))) return 1;
+  } else {
+    ok(`npm ${curNpmVer} 已存在，跳过下载`);
   }
 
   if (key === 'all') {
