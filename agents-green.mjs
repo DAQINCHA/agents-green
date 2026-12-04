@@ -11,10 +11,10 @@
  *
  * 动作：
  *   agents-green                    交互菜单
- *   agents-green install [--force] [all|claude|codex|agy|pi|codebuddy]
+ *   agents-green install [--force] [all|claude|codex|agy|antigravity|pi|codebuddy]
  *   agents-green setup              迁移后修复 / 重建命令入口
  *   agents-green update [1-7|all|check|runtime]
- *   agents-green uninstall [--dry-run|--yes|-y|--no-backup] [all|claude|codex|agy|pi|codebuddy]
+ *   agents-green uninstall [--dry-run|--yes|-y|--no-backup] [all|claude|codex|agy|antigravity|pi|codebuddy]
  *   agents-green -h | --help | help
  *
  * install / setup 会把自身收编到 $AGENTS_HOME/.dependencies/agents-green/，
@@ -71,6 +71,11 @@ const PKG_ALLOW = {
 
 const COMPONENTS = ['claude', 'codex', 'agy', 'pi', 'codebuddy'];
 
+// 命令行兼容别名：antigravity 归一化为内部 key agy
+function normalizeComponent(arg) {
+  return arg === 'antigravity' ? 'agy' : arg;
+}
+
 const FALLBACK_NODE_VER = '22.14.0';
 const FALLBACK_NPM_VER = '10.9.2';
 
@@ -122,6 +127,11 @@ const ok = (s) => out(`  ${C.green}✓${C.reset} ${s}`);
 const warn = (s) => out(`  ${C.yellow}!${C.reset} ${s}`);
 const bad = (s) => out(`  ${C.red}✗${C.reset} ${s}`);
 
+// 统一清屏：2J 清可视区、3J 连滚动缓存一起清掉、H 光标归位；非 TTY 不动
+function clearScreen() {
+  if (process.stdout.isTTY) process.stdout.write('\x1b[2J\x1b[3J\x1b[H');
+}
+
 class FatalError extends Error {}
 
 function die(msg) {
@@ -142,8 +152,39 @@ const pNpmCli = () => path.join(H, '.dependencies', 'npm', 'bin', 'npm-cli.js');
 const pNpxCli = () => path.join(H, '.dependencies', 'npm', 'bin', 'npx-cli.js');
 const pNpmCache = () => path.join(H, '.dependencies', '.npm-cache');
 const pPlatform = () => path.join(H, '.dependencies', '.platform');
-const pAgy = () => path.join(H, 'agy', IS_WIN ? 'agy.exe' : 'agy');
-const pAgyVer = () => path.join(H, 'agy', '.version');
+const pAgyDir = () => path.join(H, 'antigravity');
+const pLegacyAgyDir = () => path.join(H, 'agy');
+const pAgy = () => path.join(pAgyDir(), IS_WIN ? 'agy.exe' : 'agy');
+const pAgyVer = () => path.join(pAgyDir(), '.version');
+// 组件目录名：Antigravity 的目录叫 antigravity/，命令名仍是 agy
+const compDir = (key) => (key === 'agy' ? 'antigravity' : key);
+
+// 只读兼容：antigravity/ 不存在时识别旧的 agy/ 目录，绝不修改磁盘
+function agyReadDir() {
+  if (!isDir(pAgyDir()) && isDir(pLegacyAgyDir())) return pLegacyAgyDir();
+  return pAgyDir();
+}
+
+function agyInstalled() {
+  const dir = agyReadDir();
+  return exists(path.join(dir, 'agy')) || exists(path.join(dir, 'agy.exe')) || exists(path.join(dir, '.version'));
+}
+
+// 写入前把旧的 agy/ 迁到 antigravity/，老目录只读仍然可用
+function migrateLegacyAgyDir() {
+  const legacy = pLegacyAgyDir();
+  const target = pAgyDir();
+  if (!isDir(legacy) || isSymlink(legacy)) return false;
+  if (exists(target) || isSymlink(target)) return false;
+  try {
+    fs.renameSync(legacy, target);
+    ok('已将旧目录 agy/ 迁移为 antigravity/');
+    return true;
+  } catch (e) {
+    warn(`无法把旧目录 ${legacy} 迁移为 ${target}${e && e.code ? `（${e.code}）` : ''}，请手动移动`);
+    return false;
+  }
+}
 // 收编到 .dependencies 下的自身副本，agg 入口长期指向这里
 const pSelfCopyDir = () => path.join(H, '.dependencies', 'agents-green');
 const SELF_SCRIPTS = ['agents-green.mjs', 'agents-green.sh', 'agents-green.command', 'agents-green.cmd'];
@@ -721,7 +762,7 @@ function unixEntryBody(name) {
     case 'cbc':
       return `export DISABLE_AUTOUPDATER=1\nexec "${node}" "${path.join(H, 'codebuddy', 'node_modules', '.bin', name)}" "$@"`;
     case 'agy':
-      return `export AGY_CLI_DISABLE_AUTO_UPDATE=true\nexec "${path.join(H, 'agy', 'agy')}" "$@"`;
+      return `export AGY_CLI_DISABLE_AUTO_UPDATE=true\nexec "${pAgy()}" "$@"`;
     case 'node':
       return '';
     case 'npm':
@@ -1200,10 +1241,23 @@ function entryInvocation(name) {
   return { cmd: path.join(H, comp, 'node_modules', '.bin', name), args: [] };
 }
 
+// 直接读本地安装包里的 version 字段（< 1ms），读不到返回空
+function readLocalPkgVersion(key) {
+  const pkgName = PKG[key];
+  if (!pkgName) return '';
+  const pkgJson = path.join(H, compDir(key), 'node_modules', ...pkgName.split('/'), 'package.json');
+  try {
+    const j = JSON.parse(fs.readFileSync(pkgJson, 'utf8'));
+    return typeof j.version === 'string' ? j.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 function currentVersion(key) {
   if (key === 'agy') {
     try {
-      const v = fs.readFileSync(pAgyVer(), 'utf8').split(/\r?\n/)[0].trim();
+      const v = fs.readFileSync(path.join(agyReadDir(), '.version'), 'utf8').split(/\r?\n/)[0].trim();
       return v;
     } catch {
       return '';
@@ -1211,6 +1265,9 @@ function currentVersion(key) {
   }
   const inv = entryInvocation(key);
   if (!inv || !exists(inv.cmd)) return '';
+  // 优先读 package.json：免去每次冷启动 4 个大包跑 --version 的数秒延迟
+  const local = readLocalPkgVersion(key);
+  if (local) return local;
   const r = run(inv.cmd, [...inv.args, '--version'], { timeout: 30000 });
   if (r.status !== 0) return '';
   let v = firstLine(r.stdout || r.stderr);
@@ -1226,6 +1283,20 @@ function currentRuntimeVersions() {
   S.curNpm = nodeOk && isFile(pNpmCli())
     ? firstLine(run(node, [pNpmCli(), '-v']).stdout)
     : '';
+}
+
+// 菜单重绘前的瞬时同步：只读本地磁盘，不联网、不跑 --version，保证「当前版本」永远实时
+function syncLocalVersions() {
+  for (const k of COMPONENTS) S.cur[k] = currentVersion(k);
+  const nodeOk = exists(pNode());
+  const npmOk = nodeOk && isFile(pNpmCli());
+  if (!nodeOk) {
+    S.curNode = '';
+    S.curNpm = '';
+    return;
+  }
+  if (!S.curNode || (npmOk && !S.curNpm)) currentRuntimeVersions();
+  if (!npmOk) S.curNpm = '';
 }
 
 async function fetchLatest(key) {
@@ -1280,13 +1351,24 @@ async function ensureStatus() {
   await refreshStatus();
 }
 
-function refreshAfterInstall(keys) {
-  for (const k of keys) {
-    const v = currentVersion(k);
-    S.cur[k] = v;
-    S.latest[k] = v;
+// 安装尝试后立刻按本地磁盘刷新：失败也刷新，不留旧状态
+function syncAfterInstallAttempt(keys, rc, hadNpm) {
+  for (const k of keys) S.cur[k] = currentVersion(k);
+  if (rc === 0) {
+    for (const k of keys) if (S.cur[k]) S.latest[k] = S.cur[k];
   }
   currentRuntimeVersions();
+  // 安装前没有 npm、这次刚装上：远端最新版还是空的，标记失效让菜单补查一次
+  const npmKeys = ['claude', 'codex', 'pi', 'codebuddy'];
+  if (!hadNpm && isFile(pNpmCli()) && npmKeys.some((k) => !S.latest[k])) S.fresh = false;
+}
+
+// 卸载后只刷新本地状态：不联网、不打印「正在获取版本信息...」
+function refreshAfterUninstall(keys) {
+  const full = keys.length === COMPONENTS.length;
+  const list = full ? COMPONENTS : keys;
+  for (const k of list) S.cur[k] = currentVersion(k);
+  if (full) currentRuntimeVersions();
   S.fresh = true;
 }
 
@@ -1339,9 +1421,34 @@ function getRl() {
   return rl;
 }
 
+// 关闭并丢弃单例 readline：外部进程（npm / curl / node）运行期间不让它继续占用 stdin，
+// 避免缓存的按键在菜单重绘时突然生效导致乱跳
+function closeRl() {
+  if (!rl) return;
+  const r = rl;
+  rl = null;
+  try { r.close(); } catch { /* ignore */ }
+  try {
+    if (process.stdin.isTTY && typeof process.stdin.setRawMode === 'function' && process.stdin.isRaw) {
+      process.stdin.setRawMode(false);
+    }
+  } catch { /* ignore */ }
+  try {
+    if (process.stdin.isTTY && typeof process.stdin.pause === 'function') process.stdin.pause();
+  } catch { /* ignore */ }
+}
+
 function ask(prompt) {
   return new Promise((resolve) => {
+    let text = String(prompt);
+    // readline 处理多行 prompt 时光标位置会算错：前导换行先自己输出，只把单行交给 question
+    let lead = '';
+    if (text.startsWith('\n')) {
+      lead = '\n';
+      text = text.replace(/^\n+/, '');
+    }
     const r = getRl();
+    if (lead) process.stdout.write(lead);
     let settled = false;
     const onClose = () => {
       if (settled) return;
@@ -1349,7 +1456,7 @@ function ask(prompt) {
       resolve(null);
     };
     r.once('close', onClose);
-    r.question(prompt, (answer) => {
+    r.question(text, (answer) => {
       if (settled) return;
       settled = true;
       r.removeListener('close', onClose);
@@ -1428,6 +1535,7 @@ async function installAgy(ver) {
     bad('AGY_VER 只接受 latest 或留空；manifest 只提供最新版，旧版没有可靠下载地址');
     return false;
   }
+  migrateLegacyAgyDir();
   step('安装 Antigravity');
   out(`  ${C.dim}读取版本清单...${C.reset}`);
   const m = await agyManifest();
@@ -1475,7 +1583,7 @@ async function installAgy(ver) {
     }
   }
 
-  fs.mkdirSync(path.join(H, 'agy'), { recursive: true });
+  fs.mkdirSync(pAgyDir(), { recursive: true });
   const agyTarget = pAgy();
   // 同目录临时文件 + 原子 rename：避免覆盖正在运行的 agy 触发 ETXTBSY
   const agyTmp = path.join(path.dirname(agyTarget), `.${path.basename(agyTarget)}.new-${process.pid}`);
@@ -1560,6 +1668,7 @@ function claudeGitHint() {
 }
 
 async function installAction(key) {
+  closeRl();
   const nodeVerEnv = process.env.NODE_VER || '';
   const npmVerEnv = process.env.NPM_VER || '';
   const claudeVer = process.env.CLAUDE_VER || 'latest';
@@ -1575,7 +1684,7 @@ async function installAction(key) {
   let checkList = [];
 
   if (!['all', ...COMPONENTS].includes(key)) {
-    bad(`未知组件：${key}（可用 all / claude / codex / agy / pi / codebuddy）`);
+    bad(`未知组件：${key}（可用 all / claude / codex / agy(antigravity) / pi / codebuddy）`);
     return 1;
   }
 
@@ -1593,7 +1702,7 @@ async function installAction(key) {
 
   // 已有安装确认
   if (key === 'all') {
-    const installed = COMPONENTS.some((c) => (c === 'agy' ? exists(pAgy()) || exists(pAgyVer()) : isDir(path.join(H, c, 'node_modules'))));
+    const installed = COMPONENTS.some((c) => (c === 'agy' ? agyInstalled() : isDir(path.join(H, c, 'node_modules'))));
     if (installed && !S.force) {
       if (INTERACTIVE) {
         if (!(await confirmOverwrite('五个 CLI'))) return 1;
@@ -1608,7 +1717,7 @@ async function installAction(key) {
   } else {
     const label = displayName(key);
     const installed = key === 'agy'
-      ? exists(pAgy()) || exists(pAgyVer())
+      ? agyInstalled()
       : isDir(path.join(H, key, 'node_modules'));
     if (installed && !S.force) {
       if (INTERACTIVE) {
@@ -1624,6 +1733,8 @@ async function installAction(key) {
     if (installed) warn(`覆盖：将替换现有 ${label}`);
   }
 
+  // 确认输入已收完，进入网络与 npm 等外部进程前彻底放开 stdin
+  closeRl();
   out(`  ${C.dim}测试 registry 连通性...${C.reset}`);
   if (!(await probeUrl('https://registry.npmjs.org/'))) {
     bad('无法访问 registry.npmjs.org，检查网络或代理');
@@ -1636,14 +1747,15 @@ async function installAction(key) {
   ok('网络正常');
 
   step('创建目录结构');
-  for (const c of key === 'all' ? COMPONENTS : [key]) fs.mkdirSync(path.join(H, c), { recursive: true });
+  if (key === 'all' || key === 'agy') migrateLegacyAgyDir();
+  for (const c of key === 'all' ? COMPONENTS : [key]) fs.mkdirSync(path.join(H, compDir(c)), { recursive: true });
   fs.mkdirSync(path.dirname(pNode()), { recursive: true });
   fs.mkdirSync(pNpmDir(), { recursive: true });
   fs.mkdirSync(pNpmCache(), { recursive: true });
   S.tmp = path.join(H, '.install-tmp');
   rmPath(S.tmp);
   fs.mkdirSync(S.tmp, { recursive: true });
-  ok(`${H}/{claude,codex,agy,pi,codebuddy,.dependencies}`);
+  ok(`${H}/{claude,codex,antigravity,pi,codebuddy,.dependencies}`);
 
   // 安装阶段把便携 Node 放进 PATH，供包自身生命周期脚本调用
   process.env.PATH = `${path.dirname(pNode())}${path.delimiter}${process.env.PATH || ''}`;
@@ -1864,6 +1976,7 @@ function looksLikeAgentsHome(dir) {
   return exists(nodePlace)
     || isDir(path.join(dir, 'claude'))
     || isDir(path.join(dir, 'codex'))
+    || isDir(path.join(dir, 'antigravity'))
     || isDir(path.join(dir, 'agy'))
     || isDir(path.join(dir, 'pi'));
 }
@@ -1930,7 +2043,7 @@ function checkArchAndPresent() {
   S.present = [];
   for (const c of COMPONENTS) {
     const installed = c === 'agy'
-      ? exists(pAgy()) || exists(pAgyVer())
+      ? agyInstalled()
       : isDir(path.join(H, c, 'node_modules'));
     if (installed) S.present.push(c);
     else warn(`未安装 ${c}（跳过该组件的入口）`);
@@ -1944,6 +2057,7 @@ function checkArchAndPresent() {
 }
 
 async function setupAction() {
+  closeRl();
   if (!HOME_SET) {
     const root = resolveAgentsHome();
     if (root) H = root;
@@ -1956,6 +2070,9 @@ async function setupAction() {
 
   out(`\n${C.bold}${C.cyan}────  agents-green  部署检查  ────${C.reset}`);
   out(`${C.dim}位置：${H}${C.reset}`);
+
+  // setup 会重建入口，先把老目录迁到 antigravity/，入口才能指向正确路径
+  migrateLegacyAgyDir();
 
   if (!checkArchAndPresent()) {
     out(`\n${C.red}环境不满足，已中止。${C.reset}`);
@@ -2022,6 +2139,7 @@ function updateMenuLine(title) {
 }
 
 async function doUpdate(key) {
+  closeRl();
   if (key === 'agy') return updateAgy();
   const dir = path.join(H, key);
   const label = displayName(key);
@@ -2045,11 +2163,38 @@ async function doUpdate(key) {
   return 0;
 }
 
+// 迁移目录后，把仍指向旧路径的 agy 入口改成新路径（只处理本脚本生成的文件）
+function rewriteAgyEntry() {
+  for (const d of binCandidates()) {
+    if (!isDir(d)) continue;
+    for (const name of entryNames('agy')) {
+      const target = IS_WIN ? path.join(d, `${name}.cmd`) : path.join(d, name);
+      const companion = IS_WIN ? path.join(d, name) : '';
+      for (const p of [...new Set([target, companion].filter(Boolean))]) {
+        if (!isEntryFile(p) || !isOursEntry(p)) continue;
+        const body = IS_WIN
+          ? (p.toLowerCase().endsWith('.cmd') ? winEntryBody(name) : gitBashEntryBody(name))
+          : unixEntryBody(name);
+        if (!body) continue;
+        if (IS_WIN && p.toLowerCase().endsWith('.cmd')) writeCmdShim(p, body);
+        else writeShim(p, body);
+      }
+    }
+  }
+}
+
 async function updateAgy() {
-  const bin = pAgy();
   out(`\n${C.cyan}→ 更新 Antigravity${C.reset}`);
-  if (!isFile(bin) && !isFile(pAgyVer())) {
-    out(`  ${C.red}✗ 未安装：找不到 ${path.join(H, 'agy')}${C.reset}`);
+  const migrated = migrateLegacyAgyDir();
+  // 旧目录还在、新目录也没建起来时不能继续，否则会往不存在的目录里替换
+  if (!migrated && isDir(pLegacyAgyDir()) && !isDir(pAgyDir())) {
+    bad(`旧目录 ${pLegacyAgyDir()} 无法迁移，本次未更新`);
+    return 1;
+  }
+  if (migrated) rewriteAgyEntry();
+  const bin = pAgy();
+  if (!agyInstalled()) {
+    out(`  ${C.red}✗ 未安装：找不到 ${pAgyDir()}${C.reset}`);
     return 1;
   }
   const before = currentVersion('agy');
@@ -2268,6 +2413,7 @@ function writeRuntimeHandoff({ stagedNode, npmNew, npmOld, npmDir, npmCli }) {
 }
 
 async function updateRuntime() {
+  closeRl();
   const node = pNode();
   if (!exists(node)) { bad(`找不到便携 Node：${node}`); return 1; }
 
@@ -2445,6 +2591,7 @@ async function updateRuntime() {
 }
 
 async function runChoice(choice) {
+  closeRl();
   let failed = 0;
   switch (choice) {
     case 1: if ((await doUpdate('claude')) !== 0) failed = 1; break;
@@ -2517,7 +2664,8 @@ async function updateAction(args) {
 }
 
 function drawUpdateMenu() {
-  if (process.stdout.isTTY) process.stdout.write('\x1b[2J\x1b[H');
+  syncLocalVersions();
+  clearScreen();
   updateMenuLine('版本更新');
   out(`  ${C.bold}1${C.reset}  更新 Claude Code`);
   out(`  ${C.bold}2${C.reset}  更新 Codex CLI`);
@@ -2540,13 +2688,18 @@ function isEntryFile(p) {
 
 async function uninstallOne(key) {
   const label = displayName(key);
-  const dir = path.join(H, key);
+  const candidates = key === 'agy' ? [pAgyDir(), pLegacyAgyDir()] : [path.join(H, key)];
   step(`卸载 ${label}`);
-  if (!isDir(dir)) {
-    warn(`${label} 未安装（${dir} 不存在），无需卸载`);
+  const dirs = [];
+  for (const d of candidates) {
+    if (isSymlink(d)) { warn(`跳过软链目录：${d}（请手动确认）`); continue; }
+    if (isDir(d)) dirs.push(d);
+  }
+  if (!dirs.length) {
+    warn(`${label} 未安装（${candidates.join(' / ')} 不存在），无需卸载`);
     return 0;
   }
-  ok(`目标：${dir}（${duSh(dir)}）`);
+  for (const d of dirs) ok(`目标：${d}（${duSh(d)}）`);
 
   const found = [];
   for (const d of binCandidates()) {
@@ -2582,9 +2735,9 @@ async function uninstallOne(key) {
 
   out(`\n${C.red}此操作不可撤销。${C.reset}`);
   if (key === 'agy') {
-    out(`  · 删除文件：${dir}/agy、${dir}/.version（目录里有其他内容则保留目录）`);
+    for (const d of dirs) out(`  · 删除文件：${d}/agy、${d}/.version（目录里有其他内容则保留目录）`);
   } else {
-    out(`  · 删除目录：${dir}`);
+    out(`  · 删除目录：${dirs[0]}`);
   }
   out(`  · 删除入口：${found.length} 个`);
   out(`  ${C.dim}单个卸载不做备份，需要时用「安装」重新安装即可。${C.reset}`);
@@ -2593,27 +2746,31 @@ async function uninstallOne(key) {
     if (ans !== 'yes') { out(`\n${C.dim}已取消。${C.reset}`); return 0; }
   }
 
+  closeRl();
+
   for (const p of found) {
     if (rmPath(p)) ok(`已删除 ${p}`);
     else bad(`删除失败：${p}（可能需要 sudo）`);
   }
 
   if (key === 'agy') {
-    for (const f of ['agy', 'agy.exe', '.version']) {
-      const p = path.join(dir, f);
-      if (!exists(p) && !isSymlink(p)) continue;
-      if (!rmPath(p)) bad(`删除失败：${p}`);
+    for (const d of dirs) {
+      for (const f of ['agy', 'agy.exe', '.version']) {
+        const p = path.join(d, f);
+        if (!exists(p) && !isSymlink(p)) continue;
+        if (!rmPath(p)) bad(`删除失败：${p}`);
+      }
+      const left = readdirSafe(d);
+      if (left.length === 0) {
+        try { fs.rmdirSync(d); ok(`已删除 ${d}`); } catch { warn(`保留 ${d}`); }
+      } else {
+        warn(`保留 ${d}（里面还有非本脚本的内容）`);
+      }
     }
-    const left = readdirSafe(dir);
-    if (left.length === 0) {
-      try { fs.rmdirSync(dir); ok(`已删除 ${dir}`); } catch { warn(`保留 ${dir}`); }
-    } else {
-      warn(`保留 ${dir}（里面还有非本脚本的内容）`);
-    }
-  } else if (rmPath(dir)) {
-    ok(`已删除 ${dir}`);
+  } else if (rmPath(dirs[0])) {
+    ok(`已删除 ${dirs[0]}`);
   } else {
-    bad(`删除失败：${dir}`);
+    bad(`删除失败：${dirs[0]}`);
     return 1;
   }
 
@@ -2681,8 +2838,9 @@ function listEntryCandidates(keys) {
 }
 
 async function uninstallAction(key) {
+  closeRl();
   if (!['all', ...COMPONENTS].includes(key)) {
-    die(`未知组件：${key}（可用 all / claude / codex / agy / pi / codebuddy）`);
+    die(`未知组件：${key}（可用 all / claude / codex / agy(antigravity) / pi / codebuddy）`);
   }
   const entryKeys = ['claude', 'codex', 'agy', 'pi', 'codebuddy', 'cbc', 'node', 'npm', 'npx', 'agg'];
   const failedItems = [];
@@ -2710,7 +2868,7 @@ async function uninstallAction(key) {
 
   step('将清理的脚本内容');
   out(`  ${C.dim}·${C.reset} claude / codex / pi / codebuddy 中的 node_modules、package.json、package-lock.json 等`);
-  out(`  ${C.dim}·${C.reset} agy 中的 agy 二进制、.version（其余文件保留）`);
+  out(`  ${C.dim}·${C.reset} antigravity 中的 agy 二进制、.version（残留的旧 agy/ 也一并清理，其余文件保留）`);
   out(`  ${C.dim}·${C.reset} .dependencies（Node、npm、缓存、临时目录，以及 agg 用的 agents-green 副本）`);
   out(`  ${C.dim}·${C.reset} 保留 ${H} 本身及其中其他内容`);
 
@@ -2734,13 +2892,16 @@ async function uninstallAction(key) {
   }
 
   out(`\n${C.red}此操作不可撤销。${C.reset}`);
-  out('  · 清理脚本内容：claude / codex / agy / pi / codebuddy / .dependencies');
+  out('  · 清理脚本内容：claude / codex / antigravity / pi / codebuddy / .dependencies');
   out(`  · 保留目录：${H}（及其中其他内容）`);
   out(`  · 删除入口：${foundEntries.length} 个`);
   if (!S.assumeYes) {
     const ans = await ask(`\n确认请输入 ${C.bold}yes${C.reset}，其他任意输入取消：`);
     if (ans !== 'yes') { out(`\n${C.dim}已取消。${C.reset}`); return 0; }
   }
+
+  // 确认输入已收完，备份 / 删除等外部操作期间不再占用 stdin
+  closeRl();
 
   if (S.backup && isDir(H)) {
     step('备份脚本与配置清单');
@@ -2753,6 +2914,7 @@ async function uninstallAction(key) {
       '.dependencies/agents-green/agents-green.cmd',
       'claude/package.json', 'claude/package-lock.json',
       'codex/package.json', 'codex/package-lock.json',
+      'antigravity/.version',
       'agy/.version',
       'pi/package.json', 'pi/package-lock.json',
       'codebuddy/package.json', 'codebuddy/package-lock.json',
@@ -2835,10 +2997,12 @@ async function uninstallAction(key) {
       }
     }
 
-    const agyDir = path.join(H, 'agy');
-    if (isSymlink(agyDir)) {
-      warn(`跳过软链目录：${agyDir}（请手动确认）`);
-    } else if (isDir(agyDir)) {
+    for (const agyDir of [pAgyDir(), pLegacyAgyDir()]) {
+      if (isSymlink(agyDir)) {
+        warn(`跳过软链目录：${agyDir}（请手动确认）`);
+        continue;
+      }
+      if (!isDir(agyDir)) continue;
       let cleanFail = false;
       for (const f of ['agy', 'agy.exe', '.version']) {
         const q = path.join(agyDir, f);
@@ -3008,9 +3172,11 @@ async function menuPause() {
 }
 
 async function componentMenu(title) {
-  await ensureStatus();
   while (true) {
-    if (process.stdout.isTTY) process.stdout.write('\x1b[2J\x1b[H');
+    closeRl();
+    await ensureStatus();
+    syncLocalVersions();
+    clearScreen();
     updateMenuLine(title);
     out(`  ${C.bold}1${C.reset}  ${title} Claude Code`);
     out(`  ${C.bold}2${C.reset}  ${title} Codex CLI`);
@@ -3024,16 +3190,18 @@ async function componentMenu(title) {
     const c = choice.replace(/\s+/g, '');
     if (['1', '2', '3', '4', '5'].includes(c)) {
       const key = COMPONENTS[Number(c) - 1];
+      const hadNpm = isFile(pNpmCli());
       const rc = await installAction(key);
       if (rc === 88 || rc === 89) return rc;
-      if (rc === 0) refreshAfterInstall([key]);
+      syncAfterInstallAttempt([key], rc, hadNpm);
       S.force = false;
       S.confirmed = false;
       await menuPause();
     } else if (c === '6') {
+      const hadNpm = isFile(pNpmCli());
       const rc = await installAction('all');
       if (rc === 88 || rc === 89) return rc;
-      if (rc === 0) refreshAfterInstall(COMPONENTS);
+      syncAfterInstallAttempt(COMPONENTS, rc, hadNpm);
       S.force = false;
       S.confirmed = false;
       await menuPause();
@@ -3049,9 +3217,11 @@ async function componentMenu(title) {
 }
 
 async function uninstallMenu() {
-  await ensureStatus();
   while (true) {
-    if (process.stdout.isTTY) process.stdout.write('\x1b[2J\x1b[H');
+    closeRl();
+    await ensureStatus();
+    syncLocalVersions();
+    clearScreen();
     updateMenuLine('卸载');
     out(`  ${C.bold}1${C.reset}  卸载 Claude Code`);
     out(`  ${C.bold}2${C.reset}  卸载 Codex CLI`);
@@ -3067,13 +3237,13 @@ async function uninstallMenu() {
       const key = COMPONENTS[Number(c) - 1];
       const rc = await uninstallAction(key);
       if (rc === 88 || rc === 89) return rc;
-      await refreshStatus();
+      refreshAfterUninstall([key]);
       await menuPause();
     } else if (c === '6') {
       const rc = await uninstallAction('all');
       if (rc === 88 || rc === 89) return rc;
       if (!isDir(H)) return 0;
-      await refreshStatus();
+      refreshAfterUninstall(COMPONENTS);
       await menuPause();
     } else if (['q', 'Q', 'quit', 'exit'].includes(c)) {
       return 0;
@@ -3087,9 +3257,11 @@ async function uninstallMenu() {
 }
 
 async function mainMenu() {
-  await ensureStatus();
   while (true) {
-    if (process.stdout.isTTY) process.stdout.write('\x1b[2J\x1b[H');
+    closeRl();
+    await ensureStatus();
+    syncLocalVersions();
+    clearScreen();
     updateMenuLine('工具链');
     out(`  ${C.bold}1${C.reset}  安装`);
     out(`  ${C.bold}2${C.reset}  更新（Agent/运行时）`);
@@ -3131,11 +3303,11 @@ function printHelp() {
 
 用法：
   agents-green                                           交互菜单
-  agents-green install [--force] [all|claude|codex|agy|pi|codebuddy]
+  agents-green install [--force] [all|claude|codex|agy|antigravity|pi|codebuddy]
   agents-green setup                                     迁移后修复 / 重建入口
   agents-green update [1-7|all|check|runtime]
        1-5 依次为 Claude / Codex / Antigravity / Pi / CodeBuddy，6 全部，7 运行时
-  agents-green uninstall [--dry-run|--yes|-y|--no-backup] [all|claude|codex|agy|pi|codebuddy]
+  agents-green uninstall [--dry-run|--yes|-y|--no-backup] [all|claude|codex|agy|antigravity|pi|codebuddy]
   agents-green -h | --help | help
 
 装好后任意目录通用：
@@ -3191,9 +3363,9 @@ async function dispatch(argv) {
     for (const arg of args) {
       if (arg === '--force') S.force = true;
       else if (arg === '--latest') out(`  ${C.yellow}! 默认已装最新版，--latest 不再需要${C.reset}`);
-      else if (['all', ...COMPONENTS].includes(arg)) component = arg;
+      else if (['all', ...COMPONENTS].includes(normalizeComponent(arg))) component = normalizeComponent(arg);
       else if (arg === '-h' || arg === '--help') { printHelp(); return 0; }
-      else die(`未知参数：${arg}（install 可用 --force / all|claude|codex|agy|pi|codebuddy）`);
+      else die(`未知参数：${arg}（install 可用 --force / all|claude|codex|agy|antigravity|pi|codebuddy）`);
     }
     return installAction(component);
   }
@@ -3214,9 +3386,9 @@ async function dispatch(argv) {
       if (arg === '--dry-run') S.dry = true;
       else if (arg === '--no-backup') S.backup = false;
       else if (arg === '--yes' || arg === '-y') S.assumeYes = true;
-      else if (['all', ...COMPONENTS].includes(arg)) component = arg;
+      else if (['all', ...COMPONENTS].includes(normalizeComponent(arg))) component = normalizeComponent(arg);
       else if (arg === '-h' || arg === '--help') { printHelp(); return 0; }
-      else die(`未知参数：${arg}（uninstall 可用 --dry-run / --yes / --no-backup / all|claude|codex|agy|pi|codebuddy）`);
+      else die(`未知参数：${arg}（uninstall 可用 --dry-run / --yes / --no-backup / all|claude|codex|agy|antigravity|pi|codebuddy）`);
     }
     return uninstallAction(component);
   }
